@@ -1,480 +1,754 @@
-"""이름표: 폴더 안 파일/폴더 이름 일괄 정리 도구. `python app.py`로 실행."""
+"""이름표: 폴더 안 파일/폴더 이름 일괄 정리 앱. `pythonw app.py`로 실행. 서버·브라우저·인터넷을 쓰지 않음."""
+import copy
+import csv
 import ctypes
+import difflib
 import json
 import os
 import re
-import secrets
-import stat
-import subprocess
-import sys
-import threading
-import unicodedata
-import urllib.request
-import uuid
-import webbrowser
+import tkinter as tk
 from datetime import datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from tkinter import filedialog, font as tkfont, messagebox, simpledialog, ttk
+
+import engine
 
 HERE = Path(__file__).resolve().parent
-HISTORY = Path.home() / ".nametag_history.json"
-LIMIT = 5000  # shortcut: 한 번에 5000개까지, 더 필요하면 목록을 나눠 불러오기
-RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"{p}{n}" for p in ("COM", "LPT") for n in "123456789¹²³")}
-LOCK = threading.Lock()
-PORT = 47821  # 고정해야 프리셋·규칙(브라우저 저장소는 주소별)이 다시 켜도 남음
-PROFILE = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "nametag"
+SETTINGS = Path.home() / ".nametag_settings.json"
+FONT = "Malgun Gothic"
+
+THEMES = {
+    "light": dict(bg="#e9edf5", surface="#ffffff", sunken="#f4f6fa", ink="#18213a", muted="#5d6782", line="#d5dbe8",
+                  accent="#2c46c9", on_accent="#ffffff", tape="#ffe27a", tape_ink="#2b2400", bad="#bd2f4a", bad_bg="#fdecef"),
+    "dark": dict(bg="#121726", surface="#1b2134", sunken="#232a40", ink="#e8ebf5", muted="#9aa4c0", line="#323a55",
+                 accent="#8fa2ff", on_accent="#10152a", tape="#f2d15c", tape_ink="#2b2400", bad="#ff8fa3", bad_bg="#3a1e2a"),
+}
+
+POS = [("prefix", "앞에"), ("suffix", "뒤에"), ("replace", "이름 전체를 대체")]
+# 규칙 종류: (이름, 기본값, 입력칸[(키, 라벨, 종류)])  종류: None=글자, bool=체크, list=선택
+RULES = {
+    "replace": ("찾아 바꾸기", {"find": "", "to": ""},
+                [("find", "찾을 글자", None), ("to", "바꿀 글자", None), ("regex", "정규식 사용 ($1 가능)", bool),
+                 ("case", "대소문자 구분", bool), ("ext", "확장자까지 포함", bool)]),
+    "add": ("앞뒤에 붙이기", {"prefix": "", "suffix": ""},
+            [("prefix", "앞에 붙일 글자", None), ("suffix", "뒤에 붙일 글자", None)]),
+    "number": ("번호 매기기", {"start": "1", "step": "1", "pad": "3", "pos": "suffix", "sep": "_"},
+               [("start", "시작 번호", None), ("step", "간격", None), ("pad", "자릿수", None), ("sep", "구분 글자", None),
+                ("pos", "위치", POS), ("perfolder", "폴더마다 다시 시작", bool)]),
+    "date": ("수정 날짜 넣기", {"format": "%Y-%m-%d", "pos": "prefix", "sep": "_"},
+             [("format", "날짜 모양", [("%Y-%m-%d", "2026-01-31"), ("%Y%m%d", "20260131"), ("%y%m%d", "260131"),
+                                   ("%Y-%m-%d_%H%M", "2026-01-31_1405"), ("%Y년 %m월 %d일", "2026년 01월 31일")]),
+              ("sep", "구분 글자", None), ("pos", "위치", POS)]),
+    "clean": ("깔끔하게 정리", {"nfc": True, "collapse": True, "spaces": "keep"},
+              [("nfc", "한글 자소 분리 합치기", bool), ("collapse", "겹친 공백·앞뒤 기호 정리", bool),
+               ("copies", "“(1)”, “- 복사본” 지우기", bool), ("brackets", "괄호와 그 안의 글자 지우기", bool),
+               ("special", "특수문자 지우기", bool),
+               ("spaces", "공백 처리", [("keep", "그대로"), ("_", "밑줄(_)로"), ("-", "하이픈(-)으로"), ("", "없애기")])]),
+    "case": ("대소문자", {"mode": "lower"},
+             [("mode", "바꿀 모양", [("lower", "모두 소문자"), ("upper", "모두 대문자"), ("title", "단어 첫 글자만 대문자")])]),
+    "remove": ("글자 수로 지우기", {"first": "0", "last": "0"},
+               [("first", "앞에서 몇 글자", None), ("last", "뒤에서 몇 글자", None)]),
+    "ext": ("확장자", {"mode": "lower", "value": ""},
+            [("mode", "처리", [("lower", "소문자로"), ("upper", "대문자로"), ("set", "다른 확장자로")]),
+             ("value", "새 확장자", None)]),
+}
+KINDS = {"파일만": "files", "폴더만": "folders", "파일과 폴더": "both"}
+SORTS = {"이름순": "name", "수정한 날짜순": "date", "크기순": "size"}
 
 
-class Server(ThreadingHTTPServer):
-    allow_reuse_address = False  # Windows에서는 켜 두면 같은 포트에 두 번 뜸
+def size_text(n):
+    return f"{n} B" if n < 1024 else f"{n / 1024:.1f} KB" if n < 1048576 else f"{n / 1048576:.1f} MB"
 
 
-# ---------- 규칙 ----------
+def diff(old, new):
+    """[(글자, 바뀜 여부)] 두 벌: 지금 이름, 바뀔 이름."""
+    left, right = [], []
+    for tag, a1, a2, b1, b2 in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
+        if a2 > a1:
+            left.append((old[a1:a2], tag != "equal"))
+        if b2 > b1:
+            right.append((new[b1:b2], tag != "equal"))
+    return left, right
 
-def to_int(value, default):
+
+def load_settings():
     try:
-        return int(value)
-    except (TypeError, ValueError):
-        return default
+        data = json.loads(SETTINGS.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
-def place(stem, piece, pos, sep):
-    if pos == "replace":
-        return piece
-    return f"{piece}{sep}{stem}" if pos == "prefix" else f"{stem}{sep}{piece}"
+class App:
+    def __init__(self, root):
+        self.root = root
+        saved = load_settings()
+        self.theme = saved.get("theme") if saved.get("theme") in THEMES else "light"
+        self.rules = [r for r in saved.get("rules", []) if r.get("type") in RULES]
+        self.presets = saved.get("presets", {})
+        self.folder = tk.StringVar(value=saved.get("folder", ""))
+        self.query, self.exts, self.preset = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        self.kind, self.sort = tk.StringVar(value="파일만"), tk.StringVar(value=saved.get("sort") if saved.get("sort") in SORTS else "이름순")
+        self.flags = {k: tk.BooleanVar() for k in ("desc", "recursive", "hidden", "autofix")}
+        for var in (self.folder, self.query, self.exts, self.kind, self.sort, *self.flags.values()):
+            var.trace_add("write", lambda *_: self.changed())
+        self.rows, self.excluded, self.shown_folder, self.cursor = [], set(), "", 0
+        self.message = ("", "")
+        self.timer = self.toast_timer = None
+        self.scale = root.winfo_fpixels("1i") / 96
+        root.title("이름표 - 파일 이름 정리")
+        root.geometry(f"{min(self.px(1280), root.winfo_screenwidth())}x{min(self.px(820), root.winfo_screenheight() - self.px(80))}")
+        root.minsize(self.px(940), self.px(560))
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        root.unbind_class("TCombobox", "<MouseWheel>")  # 스크롤하다 값이 바뀌는 것 방지
+        root.bind("<Control-Return>", lambda _e: self.apply())
+        root.bind("<Control-z>", self.undo_key)
+        root.bind("<slash>", self.search_key)
+        self.build()
+        self.preview()
 
+    def px(self, n):
+        return int(n * self.scale)
 
-def apply_rule(rule, stem, ext, index, mtime):
-    kind = rule.get("type")
-    if kind == "replace":
-        find = rule.get("find", "")
-        if not find:
-            return stem, ext
-        to, regex = rule.get("to", ""), rule.get("regex")
-        if regex:
-            repl = re.sub(r"\$(\d)", r"\\g<\1>", to)
-        else:
-            repl = lambda _m: to
-        pattern = find if regex else re.escape(find)
-        flags = 0 if rule.get("case") else re.IGNORECASE
-        if rule.get("ext"):
-            return os.path.splitext(re.sub(pattern, repl, stem + ext, flags=flags))
-        return re.sub(pattern, repl, stem, flags=flags), ext
-    if kind == "add":
-        return rule.get("prefix", "") + stem + rule.get("suffix", ""), ext
-    if kind == "remove":
-        first, last = max(to_int(rule.get("first"), 0), 0), max(to_int(rule.get("last"), 0), 0)
-        return stem[first:max(len(stem) - last, first)], ext
-    if kind == "case":
-        mode = rule.get("mode", "lower")
-        if mode == "title":
-            return re.sub(r"[A-Za-z]+(?:'[A-Za-z]+)?", lambda m: m[0].capitalize(), stem), ext
-        return (stem.upper() if mode == "upper" else stem.lower()), ext
-    if kind == "number":
-        number = to_int(rule.get("start"), 1) + index * to_int(rule.get("step"), 1)
-        digits = str(number).zfill(min(max(to_int(rule.get("pad"), 2), 1), 12))
-        return place(stem, digits, rule.get("pos", "suffix"), rule.get("sep", "_")), ext
-    if kind == "date":
-        text = datetime.fromtimestamp(mtime).strftime(rule.get("format") or "%Y-%m-%d")
-        return place(stem, text, rule.get("pos", "prefix"), rule.get("sep", "_")), ext
-    if kind == "clean":
-        if rule.get("nfc"):
-            stem, ext = unicodedata.normalize("NFC", stem), unicodedata.normalize("NFC", ext)
-        if rule.get("copies"):
-            stem = re.sub(r"(\s*-\s*(복사본|Copy)(\s*\(\d{1,3}\))?|\s*\(\d{1,3}\))+$", "", stem, flags=re.IGNORECASE)
-        if rule.get("brackets"):
-            stem = re.sub(r"\s*(\[[^\]]*\]|\([^)]*\)|\{[^}]*\}|【[^】]*】)\s*", " ", stem)
-        if rule.get("special"):
-            stem = re.sub(r"[^\w\s.\-()\[\]]", "", unicodedata.normalize("NFC", stem))
-        if rule.get("collapse"):
-            stem = re.sub(r"\s+", " ", stem).strip(" _-")
-        if rule.get("spaces") in ("_", "-", ""):
-            stem = re.sub(r"\s+", rule["spaces"], stem.strip())
-        return stem, ext
-    if kind == "ext" and ext:
-        mode = rule.get("mode", "lower")
-        if mode == "set":
-            value = rule.get("value", "").strip().lstrip(".")
-            return stem, f".{value}" if value else ext
-        return stem, (ext.upper() if mode == "upper" else ext.lower())
-    return stem, ext
+    # ---------- 화면 ----------
+    def style(self):
+        c, s = self.colors, ttk.Style(self.root)
+        s.theme_use("clam")
+        flat = dict(bordercolor=c["line"], lightcolor=c["surface"], darkcolor=c["surface"])
+        s.configure(".", background=c["surface"], foreground=c["ink"], font=(FONT, 10), focuscolor=c["accent"], **flat)
+        s.configure("TButton", padding=(self.px(12), self.px(5)), background=c["surface"])
+        s.map("TButton", background=[("active", c["sunken"])], bordercolor=[("focus", c["accent"]), ("active", c["accent"])],
+              foreground=[("disabled", c["muted"])])
+        s.configure("Chip.TButton", padding=(self.px(8), self.px(2)), font=(FONT, 9))
+        s.configure("Icon.TButton", padding=(self.px(5), 0), width=2)
+        s.configure("Primary.TButton", background=c["accent"], foreground=c["on_accent"], bordercolor=c["accent"],
+                    lightcolor=c["accent"], darkcolor=c["accent"], font=(FONT, 11, "bold"), padding=(self.px(20), self.px(8)))
+        s.map("Primary.TButton", background=[("disabled", c["line"]), ("active", c["accent"])],
+              foreground=[("disabled", c["muted"])], bordercolor=[("disabled", c["line"])],
+              lightcolor=[("disabled", c["line"])], darkcolor=[("disabled", c["line"])])
+        for name in ("TEntry", "TCombobox"):
+            s.configure(name, fieldbackground=c["surface"], foreground=c["ink"], insertcolor=c["ink"],
+                        arrowcolor=c["ink"], padding=self.px(4))
+            s.map(name, bordercolor=[("focus", c["accent"])], fieldbackground=[("readonly", c["surface"])],
+                  foreground=[("readonly", c["ink"])], selectbackground=[("readonly", c["surface"])],
+                  selectforeground=[("readonly", c["ink"])])
+        s.configure("Treeview", background=c["surface"], fieldbackground=c["surface"], rowheight=self.px(26))
+        s.map("Treeview", background=[("selected", c["accent"])], foreground=[("selected", c["on_accent"])])
+        s.configure("Vertical.TScrollbar", background=c["sunken"], troughcolor=c["surface"], arrowcolor=c["muted"])
+        for key, value in (("background", c["surface"]), ("foreground", c["ink"]),
+                           ("selectBackground", c["accent"]), ("selectForeground", c["on_accent"])):
+            self.root.option_add(f"*TCombobox*Listbox.{key}", value)
 
+    def frame(self, parent, bg="bg", border=False, **kw):
+        c = self.colors
+        return tk.Frame(parent, bg=c[bg], highlightthickness=1 if border else 0,
+                        highlightbackground=c["line"], highlightcolor=c["line"], **kw)
 
-def new_name(item, rules, index):
-    stem, ext = (item["name"], "") if item["is_dir"] else os.path.splitext(item["name"])
-    number_index = index
-    for rule in rules:
-        if rule.get("on", True):
-            if rule.get("type") == "number" and rule.get("perfolder"):
-                number_index = item.get("folder_index", index)
+    def label(self, parent, text="", bg="bg", fg="ink", size=10, bold=False, **kw):
+        return tk.Label(parent, text=text, bg=self.colors[bg], fg=self.colors[fg],
+                        font=(FONT, size, "bold") if bold else (FONT, size), **kw)
+
+    def check(self, parent, text, var, bg="bg", command=None):
+        c = self.colors
+        return tk.Checkbutton(parent, text=text, variable=var, command=command, bg=c[bg], fg=c["ink"],
+                              activebackground=c[bg], activeforeground=c["ink"], selectcolor=c["surface"],
+                              font=(FONT, 9), anchor="w", bd=0, highlightthickness=1,
+                              highlightbackground=c[bg], highlightcolor=c["accent"])
+
+    def build(self):
+        for child in self.root.winfo_children():
+            child.destroy()
+        c, px = self.colors, self.px
+        self.style()
+        self.root.configure(bg=c["bg"])
+        self.build_header()
+
+        body = self.frame(self.root)
+        body.pack(fill="both", expand=True, padx=px(16), pady=px(12))
+        left = self.frame(body, width=px(320))
+        left.pack(side="left", fill="y", padx=(0, px(14)))
+        left.pack_propagate(False)
+        right = self.frame(body)
+        right.pack(side="left", fill="both", expand=True)
+        self.build_rules(left)
+        self.build_table(right)
+        self.toast_label = self.label(self.root, size=10, padx=px(16), pady=px(8))
+
+    def build_header(self):
+        c, px = self.colors, self.px
+        head = self.frame(self.root, "surface")
+        head.pack(fill="x")
+        inner = self.frame(head, "surface")
+        inner.pack(fill="x", padx=px(16), pady=px(10))
+        tape = tk.Canvas(inner, width=px(92), height=px(32), bg=c["surface"], highlightthickness=0)
+        tape.create_polygon(px(14), 0, px(92), 0, px(92), px(32), px(14), px(32), 0, px(16), fill=c["tape"])
+        tape.create_text(px(52), px(16), text="이름표", fill=c["tape_ink"], font=(FONT, 13, "bold"))
+        tape.pack(side="left", padx=(0, px(14)))
+        for text, command in (("밝게/어둡게", self.toggle_theme), ("작업 기록", self.show_history),
+                              ("새로고침", self.changed), ("폴더 선택", self.pick)):
+            ttk.Button(inner, text=text, command=command).pack(side="right", padx=(px(8), 0))
+        self.label(inner, "폴더", "surface", "muted", 9).pack(side="left", padx=(0, px(6)))
+        ttk.Entry(inner, textvariable=self.folder, font=(FONT, 10)).pack(side="left", fill="x", expand=True)
+        self.frame(self.root, "line", height=1).pack(fill="x")
+
+    def build_rules(self, parent):
+        c, px = self.colors, self.px
+        ttk.Button(parent, text="새 이름으로 통일 (날짜_번호)", style="Primary.TButton", command=self.rename_fresh).pack(fill="x")
+        self.label(parent, "원래 이름은 버리고 2026-01-31_001처럼 지어요.", fg="muted", size=8).pack(anchor="w", pady=(px(2), px(10)))
+        self.label(parent, "규칙", size=12, bold=True).pack(anchor="w")
+        chips = self.frame(parent)
+        chips.pack(fill="x", pady=(px(4), px(8)))
+        chips.columnconfigure((0, 1), weight=1)
+        for i, (kind, (title, _, _)) in enumerate(RULES.items()):
+            ttk.Button(chips, text="+ " + title, style="Chip.TButton", command=lambda k=kind: self.add_rule(k)).grid(
+                row=i // 2, column=i % 2, sticky="ew", padx=px(2), pady=px(2))
+
+        presets = self.frame(parent)
+        presets.pack(side="bottom", fill="x", pady=(px(8), 0))
+        self.preset_box = ttk.Combobox(presets, textvariable=self.preset, state="readonly", values=list(self.presets), width=12)
+        self.preset_box.pack(side="left", fill="x", expand=True)
+        self.preset_box.bind("<<ComboboxSelected>>", self.load_preset)
+        for text, command in (("저장", self.save_preset), ("삭제", self.delete_preset)):
+            ttk.Button(presets, text=text, command=command, width=5).pack(side="left", padx=(px(6), 0))
+        self.label(parent, "프리셋 (자주 쓰는 규칙 묶음)", fg="muted", size=9).pack(side="bottom", anchor="w")
+
+        area = self.frame(parent)
+        area.pack(fill="both", expand=True)
+        self.rule_canvas = tk.Canvas(area, bg=c["bg"], highlightthickness=0)
+        bar = ttk.Scrollbar(area, orient="vertical", command=self.rule_canvas.yview)
+        self.rule_canvas.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        self.rule_canvas.pack(side="left", fill="both", expand=True)
+        self.rule_list = self.frame(self.rule_canvas)
+        window = self.rule_canvas.create_window(0, 0, window=self.rule_list, anchor="nw")
+        self.rule_canvas.bind("<Configure>", lambda e: self.rule_canvas.itemconfigure(window, width=e.width))
+        self.rule_list.bind("<Configure>", lambda _e: self.rule_canvas.configure(
+            scrollregion=(0, 0, 0, max(self.rule_list.winfo_reqheight(), self.rule_canvas.winfo_height()))))
+        area.bind("<Enter>", lambda _e: self.root.bind_all("<MouseWheel>", self.wheel_rules))
+        area.bind("<Leave>", lambda _e: self.root.unbind_all("<MouseWheel>"))
+        self.render_rules()
+
+    def wheel_rules(self, event):
+        self.rule_canvas.yview_scroll(-event.delta // 120, "units")
+
+    def render_rules(self):
+        px = self.px
+        for child in self.rule_list.winfo_children():
+            child.destroy()
+        self.rule_vars = []  # tk 변수는 참조를 잡고 있지 않으면 사라짐
+        if not self.rules:
+            self.label(self.rule_list, "위 버튼으로 규칙을 추가하세요.\n위에서부터 차례로 적용돼요.", fg="muted", size=9,
+                       justify="left").pack(anchor="w", pady=px(8))
+        for i, rule in enumerate(self.rules):
+            title, _, fields = RULES[rule["type"]]
+            card = self.frame(self.rule_list, "surface", border=True)
+            card.pack(fill="x", pady=(0, px(8)))
+            head = self.frame(card, "surface")
+            head.pack(fill="x", padx=px(8), pady=(px(6), px(2)))
+            on = tk.BooleanVar(value=rule.get("on", True))
+            self.bind_rule(rule, "on", on)
+            box = self.check(head, title, on, "surface")
+            box.configure(font=(FONT, 10, "bold"))
+            box.pack(side="left")
+            for text, command, enabled in (("✕", lambda i=i: self.drop_rule(i), True),
+                                           ("↓", lambda i=i: self.move_rule(i, 1), i < len(self.rules) - 1),
+                                           ("↑", lambda i=i: self.move_rule(i, -1), i > 0)):
+                ttk.Button(head, text=text, style="Icon.TButton", command=command,
+                           state="normal" if enabled else "disabled").pack(side="right", padx=px(1))
+            grid = self.frame(card, "surface")
+            grid.pack(fill="x", padx=px(10), pady=(0, px(8)))
+            grid.columnconfigure((0, 1), weight=1, uniform="f")
+            row, col = 0, 0
+            for key, text, kind in fields:
+                if kind is bool:
+                    row, col = row + (col > 0), 0
+                    var = tk.BooleanVar(value=bool(rule.get(key)))
+                    self.bind_rule(rule, key, var)
+                    self.check(grid, text, var, "surface").grid(row=row, column=0, columnspan=2, sticky="w")
+                    row += 1
+                    continue
+                cell = self.frame(grid, "surface")
+                wide = key in ("format", "spaces")
+                if wide:
+                    row, col = row + (col > 0), 0
+                cell.grid(row=row, column=col, columnspan=2 if wide else 1, sticky="ew", padx=px(2), pady=px(2))
+                self.label(cell, text, "surface", "muted", 8).pack(anchor="w")
+                if isinstance(kind, list):
+                    labels = dict(kind)
+                    var = tk.StringVar(value=labels.get(rule.get(key), kind[0][1]))
+                    self.bind_rule(rule, key, var, {t: v for v, t in kind})
+                    ttk.Combobox(cell, textvariable=var, values=list(labels.values()), state="readonly", width=8).pack(fill="x")
+                else:
+                    var = tk.StringVar(value=rule.get(key, ""))
+                    self.bind_rule(rule, key, var)
+                    ttk.Entry(cell, textvariable=var, width=8).pack(fill="x")
+                if wide or col == 1:
+                    row, col = row + 1, 0
+                else:
+                    col = 1
+
+    def bind_rule(self, rule, key, var, values=None):
+        self.rule_vars.append(var)
+
+        def update(*_):
+            rule[key] = values[var.get()] if values else var.get()
+            self.changed()
+
+        var.trace_add("write", update)
+
+    def add_rule(self, kind):
+        self.rules.append({"type": kind, "on": True, **RULES[kind][1]})
+        self.render_rules()
+        self.changed()
+
+    def rename_fresh(self):
+        """원래 이름과 상관없이 '수정날짜_번호'로. 오래된 것부터 번호를 매김."""
+        self.sort.set("수정한 날짜순")
+        self.flags["desc"].set(False)
+        self.rules = []
+        self.preview()
+        pad = str(max(3, len(str(len(self.rows)))))  # 자릿수가 모자라면 이름순 정렬이 어긋남
+        self.rules = [{"type": "number", "on": True, **RULES["number"][1], "pos": "replace", "pad": pad},
+                      {"type": "date", "on": True, **RULES["date"][1]},
+                      {"type": "ext", "on": True, **RULES["ext"][1]}]
+        self.render_rules()
+        self.preview()
+        if not self.rows:
+            self.toast("먼저 정리할 폴더를 골라 주세요")
+
+    def drop_rule(self, i):
+        del self.rules[i]
+        self.render_rules()
+        self.changed()
+
+    def move_rule(self, i, step):
+        self.rules[i], self.rules[i + step] = self.rules[i + step], self.rules[i]
+        self.render_rules()
+        self.changed()
+
+    def build_table(self, parent):
+        c, px = self.colors, self.px
+        line = self.frame(parent)
+        line.pack(fill="x")
+        for text, var, choices, width, grow in (("이름 검색 ( / )", self.query, None, 14, True),
+                                                ("확장자 (예: jpg, png)", self.exts, None, 16, False),
+                                                ("대상", self.kind, list(KINDS), 12, False),
+                                                ("정렬", self.sort, list(SORTS), 13, False)):
+            cell = self.frame(line)
+            cell.pack(side="left", fill="x", expand=grow, padx=(0, px(8)))
+            self.label(cell, text, fg="muted", size=8).pack(anchor="w")
+            if choices:
+                ttk.Combobox(cell, textvariable=var, values=choices, state="readonly", width=width).pack(fill="x")
             else:
-                number_index = index
-            stem, ext = apply_rule(rule, stem, ext, number_index, item["mtime"])
-    return stem + ext
+                entry = ttk.Entry(cell, textvariable=var, width=width)
+                entry.pack(fill="x")
+                if var is self.query:
+                    self.search_entry = entry
+        checks = self.frame(parent)
+        checks.pack(fill="x", pady=(px(6), px(8)))
+        for key, text in (("desc", "역순"), ("recursive", "하위 폴더"), ("hidden", "숨김 항목"), ("autofix", "겹치면 번호 붙이기")):
+            self.check(checks, text, self.flags[key]).pack(side="left", padx=(0, px(14)))
 
+        actions = self.frame(parent)
+        actions.pack(side="bottom", fill="x", pady=(px(8), 0))
+        self.apply_button = ttk.Button(actions, text="이름 바꾸기", style="Primary.TButton", command=self.apply, state="disabled")
+        self.apply_button.pack(side="right")
+        ttk.Button(actions, text="되돌리기", command=self.undo).pack(side="right", padx=px(8))
+        ttk.Button(actions, text="목록 CSV 저장", command=self.save_csv).pack(side="right")
+        self.summary = self.label(actions, bold=True, anchor="w")
+        self.summary.pack(side="left", fill="x", expand=True)
+        self.detail = self.label(parent, fg="muted", size=9, anchor="w", width=1)
+        self.detail.pack(side="bottom", fill="x", pady=(px(4), 0))
 
-def name_error(name):
-    if not name or name in (".", ".."):
-        return "이름이 비어 있어요"
-    bad = sorted({c for c in name if c in '<>:"/\\|?*' or ord(c) < 32})
-    if bad:
-        return "쓸 수 없는 문자: " + " ".join(c if c.isprintable() else "제어문자" for c in bad)
-    if name[-1] in ". ":
-        return "끝에 점이나 공백을 둘 수 없어요"
-    if name.split(".")[0].rstrip().upper() in RESERVED:
-        return "Windows 예약 이름이에요"
-    if len(name.encode("utf-16-le")) // 2 > 255:
-        return "이름이 255자를 넘어요"
-    return ""
+        box = self.frame(parent, "surface", border=True)
+        box.pack(fill="both", expand=True)
+        self.head_canvas = tk.Canvas(box, height=px(30), bg=c["sunken"], highlightthickness=0)
+        self.head_canvas.pack(fill="x")
+        self.head_canvas.bind("<Button-1>", self.click_head)
+        bar = ttk.Scrollbar(box, orient="vertical", command=self.scroll)
+        bar.pack(side="right", fill="y")
+        self.table = tk.Canvas(box, bg=c["surface"], highlightthickness=1, highlightbackground=c["surface"],
+                               highlightcolor=c["accent"], yscrollcommand=bar.set, takefocus=1,
+                               yscrollincrement=px(24))
+        self.table.pack(fill="both", expand=True)
+        self.table.bind("<Configure>", lambda _e: self.draw())
+        self.table.bind("<Button-1>", self.click_row)
+        self.table.bind("<MouseWheel>", lambda e: self.scroll("scroll", -e.delta // 60, "units"))
+        self.table.bind("<Up>", lambda _e: self.move_cursor(-1))
+        self.table.bind("<Down>", lambda _e: self.move_cursor(1))
+        self.table.bind("<space>", lambda _e: self.toggle(self.cursor))
+        self.fonts = {name: tkfont.Font(family=FONT, size=size, weight=weight, overstrike=strike) for name, size, weight, strike in
+                      (("name", 10, "normal", 0), ("new", 10, "bold", 0), ("gone", 10, "normal", 1), ("small", 8, "normal", 0))}
+        self.show_summary()
 
+    # ---------- 표 ----------
+    def columns(self):
+        width = max(self.table.winfo_width(), self.px(500))
+        check, status = self.px(40), self.px(190)
+        name = (width - check - status) // 2
+        return [0, check, check + name, check + 2 * name, width]
 
-# ---------- 목록과 계획 ----------
+    def scroll(self, *args):
+        self.table.yview(*args)
+        self.draw()
 
-def natural_key(text):
-    return [(0, int(p), "") if p.isdecimal() else (1, 0, p.casefold()) for p in re.split(r"(\d+)", text) if p]
+    def segments(self, x, y, limit, parts):
+        """[(글자, 글꼴, 글자색, 배경색)]을 이어 그림. 넘치면 …로 자름."""
+        for text, name, fg, bg in parts:
+            font = self.fonts[name]
+            cut = False
+            if x + font.measure(text) > limit:
+                cut = True
+                while text and x + font.measure(text + "…") > limit:
+                    text = text[:-1]
+                text += "…"
+            width = font.measure(text)
+            if bg:
+                self.table.create_rectangle(x, y - self.px(10), x + width, y + self.px(10), fill=bg, outline="")
+            self.table.create_text(x, y, text=text, anchor="w", font=font, fill=fg)
+            x += width
+            if cut:
+                return
 
+    def mark(self, canvas, x, y, on, partial=False):
+        c, r = self.colors, self.px(8)
+        canvas.create_rectangle(x - r, y - r, x + r, y + r, fill=c["accent"] if on or partial else c["surface"],
+                                outline=c["accent"] if on or partial else c["muted"])
+        if on or partial:
+            canvas.create_text(x, y, text="–" if partial else "✓", fill=c["on_accent"], font=(FONT, 9, "bold"))
 
-def is_hidden(entry):
-    if entry.name.startswith("."):
-        return True
-    attrs = getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0)
-    return bool(attrs & (stat.FILE_ATTRIBUTE_HIDDEN | stat.FILE_ATTRIBUTE_SYSTEM))
+    def draw(self):
+        c, px, table = self.colors, self.px, self.table
+        cols, height = self.columns(), px(46)
+        view = table.winfo_height()
+        table.configure(scrollregion=(0, 0, 0, max(len(self.rows) * height, view)))
+        table.delete("all")
+        self.head_canvas.delete("all")
+        off = sum(r["status"] == "off" for r in self.rows)
+        self.mark(self.head_canvas, px(21), px(15), bool(self.rows) and not off, 0 < off < len(self.rows))
+        for i, text in enumerate(("지금 이름", "바뀔 이름", "상태"), 1):
+            self.head_canvas.create_text(cols[i] + px(8), px(15), text=text, anchor="w", fill=c["muted"], font=(FONT, 9, "bold"))
+        if not self.rows:
+            title, text = self.message
+            middle = max(table.winfo_width(), px(500)) // 2
+            table.create_text(middle, px(70), text=title, fill=c["ink"], font=(FONT, 13, "bold"))
+            table.create_text(middle, px(100), text=text, fill=c["muted"], font=(FONT, 10), width=px(520), justify="center")
+            return
+        # 보이는 줄만 그리므로 5000개도 버벅이지 않음
+        first = max(int(table.canvasy(0)) // height, 0)
+        for i in range(first, min(first + view // height + 2, len(self.rows))):
+            row, top = self.rows[i], i * height
+            mid, status = top + px(17), row["status"]
+            if status == "error":
+                table.create_rectangle(0, top, cols[-1], top + height, fill=c["bad_bg"], outline="")
+            if i == self.cursor:
+                table.create_rectangle(0, top, px(3), top + height, fill=c["accent"], outline="")
+            table.create_line(0, top + height, cols[-1], top + height, fill=c["line"])
+            self.mark(table, px(21), mid, status != "off")
+            ink = "muted" if status in ("off", "same") else "ink"
+            before, after = diff(row["old"], row["new"]) if status in ("ok", "error") else ([(row["old"], False)], [(row["new"], False)])
+            icon = [("📁 ", "name", c["muted"], None)] if row["is_dir"] else []
+            self.segments(cols[1] + px(8), mid, cols[2] - px(8), icon + [
+                (t, "gone" if changed else "name", c["bad"] if changed else c[ink], None) for t, changed in before])
+            self.segments(cols[2] + px(8), mid, cols[3] - px(8), [
+                (t, "new", c["tape_ink"] if changed else c[ink], c["tape"] if changed else None) for t, changed in after])
+            state = {"ok": "변경", "same": "그대로", "off": "제외", "error": row["message"]}[status]
+            self.segments(cols[3] + px(8), mid, cols[4] - px(6), [(state, "small", c["bad" if status == "error" else "muted"], None)])
+            folder = os.path.dirname(row["rel"])
+            if folder:
+                self.segments(cols[1] + px(8), top + px(36), cols[3] - px(8), [(folder + "/", "small", c["muted"], None)])
+            info = f"{'폴더' if row['is_dir'] else size_text(row['size'])}, {datetime.fromtimestamp(row['mtime']):%Y-%m-%d}"
+            self.segments(cols[3] + px(8), top + px(36), cols[4] - px(6), [(info, "small", c["muted"], None)])
 
+    def show_detail(self):
+        if 0 <= self.cursor < len(self.rows):
+            row = self.rows[self.cursor]
+            self.detail.configure(text=f"{row['old']}  →  {row['new']}" + (f"   ({row['message']})" if row["message"] else ""))
+        else:
+            self.detail.configure(text="")
 
-def scan(root, opts):
-    kind = opts.get("kind", "files")
-    query = unicodedata.normalize("NFC", opts.get("query", "")).casefold()
-    exts = {e.lstrip(".").casefold() for e in re.split(r"[,\s]+", opts.get("exts", "")) if e}
-    items, stack = [], [root]
-    while stack:
-        folder = stack.pop()
+    def click_row(self, event):
+        self.table.focus_set()
+        i = int(self.table.canvasy(event.y)) // self.px(46)
+        if 0 <= i < len(self.rows):
+            self.cursor = i
+            if event.x < self.px(40):
+                self.toggle(i)
+            self.draw()
+            self.show_detail()
+
+    def move_cursor(self, step):
+        if not self.rows:
+            return
+        self.cursor = min(max(self.cursor + step, 0), len(self.rows) - 1)
+        height, top, view = self.px(46), self.table.canvasy(0), self.table.winfo_height()
+        total = max(len(self.rows) * height, view)
+        if self.cursor * height < top:
+            self.table.yview_moveto(self.cursor * height / total)
+        elif (self.cursor + 1) * height > top + view:
+            self.table.yview_moveto(((self.cursor + 1) * height - view) / total)
+        self.draw()
+        self.show_detail()
+
+    def toggle(self, i):
+        if 0 <= i < len(self.rows):
+            self.excluded ^= {self.rows[i]["rel"]}
+            self.cursor = i
+            self.changed()
+
+    def click_head(self, event):
+        if event.x < self.px(40):
+            self.excluded = set() if any(r["status"] == "off" for r in self.rows) else {r["rel"] for r in self.rows}
+            self.changed()
+
+    # ---------- 미리보기 ----------
+    @property
+    def colors(self):
+        return THEMES[self.theme]
+
+    def options(self):
+        return {"kind": KINDS[self.kind.get()], "sort": SORTS[self.sort.get()], "query": self.query.get(),
+                "exts": self.exts.get(), "excluded": list(self.excluded),
+                **{k: v.get() for k, v in self.flags.items()}}
+
+    def changed(self):
+        if not hasattr(self, "apply_button"):
+            return
+        self.apply_button.configure(state="disabled")  # 새 미리보기 전에는 적용 금지
+        if self.timer:
+            self.root.after_cancel(self.timer)
+        self.timer = self.root.after(200, self.preview)
+
+    def preview(self):
+        if self.timer:
+            self.root.after_cancel(self.timer)
+            self.timer = None
+        folder = self.folder.get().strip().strip('"')
+        if folder != self.shown_folder:
+            self.excluded.clear()
+            self.cursor = 0
+            self.table.yview_moveto(0)
+        self.shown_folder, self.rows = folder, []
         try:
-            entries = list(os.scandir(folder))
-        except PermissionError:
-            if folder == root:
-                raise
-            continue
-        for entry in entries:
-            if not opts.get("hidden") and is_hidden(entry):
-                continue
-            is_dir = entry.is_dir(follow_symlinks=False)
-            if is_dir and opts.get("recursive"):
-                stack.append(entry.path)
-            if (kind == "files" and is_dir) or (kind == "folders" and not is_dir):
-                continue
-            if query and query not in unicodedata.normalize("NFC", entry.name).casefold():
-                continue
-            if exts and (is_dir or os.path.splitext(entry.name)[1].lstrip(".").casefold() not in exts):
-                continue
-            info = entry.stat(follow_symlinks=False)
-            rel = Path(entry.path).relative_to(root).as_posix()
-            items.append({"rel": rel, "name": entry.name, "is_dir": is_dir,
-                          "mtime": info.st_mtime, "size": info.st_size})
-        if len(items) > LIMIT:
-            raise ValueError(f"항목이 {LIMIT}개를 넘어요. 검색어나 확장자로 좁혀 주세요.")
-    by = opts.get("sort", "name")
-    key = {"name": lambda i: natural_key(i["name"]),
-           "date": lambda i: (i["mtime"], natural_key(i["name"])),
-           "size": lambda i: (i["size"], natural_key(i["name"]))}.get(by, lambda i: natural_key(i["name"]))
-    items.sort(key=key, reverse=bool(opts.get("desc")))
-    items.sort(key=lambda i: natural_key(os.path.dirname(i["rel"])))  # 폴더별로 묶기 (stable)
-    return items
+            if not folder:
+                self.message = ("정리할 폴더를 골라 주세요", "‘폴더 선택’을 누르거나 위 칸에 경로를 붙여넣으세요.")
+            elif not os.path.isabs(folder) or not os.path.isdir(folder):
+                self.message = ("폴더를 찾을 수 없어요", "전체 경로를 확인해 주세요.")
+            else:
+                self.rows = engine.plan(folder, self.rules, self.options())
+                self.message = ("해당하는 항목이 없어요", "검색어, 확장자, 대상 설정을 확인해 보세요.")
+        except re.error as error:
+            self.message = ("정규식이 잘못됐어요", str(error))
+        except Exception as error:  # 화면 경계: 모든 오류를 알려줌
+            self.message = ("미리보기를 만들 수 없어요", str(error))
+        self.cursor = min(self.cursor, max(len(self.rows) - 1, 0))
+        self.draw()
+        self.show_summary()
+        self.show_detail()
+        self.save_settings()
 
+    def show_summary(self):
+        ok = sum(r["status"] == "ok" for r in self.rows)
+        errors = sum(r["status"] == "error" for r in self.rows)
+        text = (f"{errors}개에 문제가 있어요. 고치거나 선택을 해제하세요." if errors
+                else f"전체 {len(self.rows)}개 중 {ok}개 변경" if self.rows else "")
+        self.summary.configure(text=text, fg=self.colors["bad" if errors else "ink"])
+        self.apply_button.configure(text=f"{ok}개 이름 바꾸기" if ok else "이름 바꾸기",
+                                    state="normal" if ok and not errors else "disabled")
 
-def check_conflicts(root, rows, autofix):
-    """바뀌는 행(status == ok)의 새 이름이 서로 또는 남는 항목과 겹치는지 검사."""
-    groups = {}
-    for row in rows:
-        if row["status"] == "ok":
-            groups.setdefault(os.path.dirname(row["rel"]), []).append(row)
-    for parent, group in groups.items():
-        leaving = {os.path.basename(r["rel"]).casefold() for r in group}
-        taken = {n.casefold() for n in os.listdir(os.path.join(root, parent))} - leaving
-        if autofix:
-            for row in group:
-                stem, ext = (row["new"], "") if row["is_dir"] else os.path.splitext(row["new"])
-                n = 2
-                while row["new"].casefold() in taken:
-                    row["new"] = f"{stem} ({n}){ext}"
-                    n += 1
-                taken.add(row["new"].casefold())
-                if error := name_error(row["new"]):
-                    row.update(status="error", message=error)
-        else:
-            counts = {}
-            for row in group:
-                counts[row["new"].casefold()] = counts.get(row["new"].casefold(), 0) + 1
-            for row in group:
-                if counts[row["new"].casefold()] > 1:
-                    row.update(status="error", message="바뀔 이름이 서로 겹쳐요")
-                elif row["new"].casefold() in taken:
-                    row.update(status="error", message="같은 이름이 이미 있어요")
+    # ---------- 동작 ----------
+    def toast(self, text):
+        if self.toast_timer:
+            self.root.after_cancel(self.toast_timer)
+        self.toast_label.configure(text=text, bg=self.colors["ink"], fg=self.colors["surface"])
+        self.toast_label.place(relx=0.5, rely=1, y=-self.px(70), anchor="s")
+        self.toast_label.lift()
+        self.toast_timer = self.root.after(3500, self.toast_label.place_forget)
 
+    def pick(self):
+        if folder := filedialog.askdirectory(parent=self.root, title="정리할 폴더"):
+            self.folder.set(os.path.normpath(folder))
+            self.preview()
 
-def plan(root, rules, opts):
-    excluded = set(opts.get("excluded", []))
-    rows, index, per_folder = [], 0, {}
-    for item in scan(root, opts):
-        parent = os.path.dirname(item["rel"])
-        row = {"rel": item["rel"], "old": item["name"], "new": item["name"], "is_dir": item["is_dir"],
-               "size": item["size"], "mtime": item["mtime"], "status": "off", "message": ""}
-        rows.append(row)
-        if item["rel"] in excluded:
-            continue
-        item["folder_index"] = per_folder.get(parent, 0)
-        per_folder[parent] = item["folder_index"] + 1
-        row["new"] = new_name(item, rules, index)
-        index += 1
-        if row["new"] == row["old"]:
-            row["status"] = "same"
-        elif error := name_error(row["new"]):
-            row.update(status="error", message=error)
-        else:
-            row["status"] = "ok"
-    check_conflicts(root, rows, opts.get("autofix"))
-    for row in rows:
-        if row["status"] == "ok" and row["new"] == row["old"]:
-            row["status"] = "same"
-    return rows
+    def apply(self):
+        if str(self.apply_button["state"]) == "disabled":
+            return
+        folder = self.shown_folder
+        items = [{"rel": r["rel"], "new": r["new"]} for r in self.rows if r["status"] == "ok"]
+        if not messagebox.askyesno("이름 바꾸기", f"{len(items)}개의 이름을 바꿀까요?\n\n{folder}\n\n‘되돌리기’로 원래대로 돌릴 수 있어요.",
+                                   parent=self.root):
+            return
+        try:
+            count = engine.apply(folder, items)
+            self.excluded.clear()
+            self.toast(f"{count}개의 이름을 바꿨어요")
+        except Exception as error:
+            messagebox.showerror("바꾸지 못했어요", str(error), parent=self.root)
+        self.preview()
 
+    def undo(self):
+        try:
+            history = engine.load_history()
+            if not history:
+                return self.toast("되돌릴 작업이 없어요")
+            batch = history[-1]
+            if not messagebox.askyesno("되돌리기", f"마지막 작업을 되돌릴까요?\n\n{batch['folder']}\n{batch['count']}개 "
+                                       f"({batch['time'].replace('T', ' ')})", parent=self.root):
+                return
+            count = engine.undo()
+            self.excluded.clear()
+            self.toast(f"{count}개를 되돌렸어요")
+        except Exception as error:
+            messagebox.showerror("되돌리지 못했어요", str(error), parent=self.root)
+        self.preview()
 
-# ---------- 실행과 되돌리기 ----------
+    def undo_key(self, event):
+        if not isinstance(event.widget, ttk.Entry):
+            self.undo()
 
-def load_history():
-    try:
-        return json.loads(HISTORY.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return []
+    def search_key(self, event):
+        if not isinstance(event.widget, ttk.Entry):
+            self.search_entry.focus_set()
+            return "break"
 
+    def show_history(self):
+        px = self.px
+        window = self.history_window = tk.Toplevel(self.root, bg=self.colors["surface"])
+        window.title("작업 기록")
+        window.geometry(f"{px(760)}x{px(480)}")
+        window.transient(self.root)
+        window.bind("<Escape>", lambda _e: window.destroy())
+        self.label(window, "기록을 지워도 파일 이름은 그대로예요. 대신 그 작업은 되돌릴 수 없어요. 최근 50건까지 보관해요.",
+                   "surface", "muted", 9).pack(anchor="w", padx=px(14), pady=(px(12), px(8)))
+        buttons = self.frame(window, "surface")
+        buttons.pack(side="bottom", fill="x", padx=px(14), pady=px(12))
+        area = self.frame(window, "surface", border=True)
+        area.pack(fill="both", expand=True, padx=px(14))
+        tree = self.history_tree = ttk.Treeview(area, show="tree", selectmode="extended")
+        bar = ttk.Scrollbar(area, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        tree.pack(side="left", fill="both", expand=True)
+        ttk.Button(buttons, text="선택한 기록 삭제", command=self.delete_selected).pack(side="left")
+        ttk.Button(buttons, text="전체 삭제", command=self.delete_all).pack(side="left", padx=px(8))
+        ttk.Button(buttons, text="닫기", command=window.destroy).pack(side="right")
+        self.fill_history()
 
-def save_history(batches):
-    temp = HISTORY.with_suffix(".tmp")
-    temp.write_text(json.dumps(batches[-50:], ensure_ascii=False), encoding="utf-8")
-    os.replace(temp, HISTORY)
+    def fill_history(self):
+        tree = self.history_tree
+        tree.delete(*tree.get_children())
+        try:
+            batches = [engine.describe(b) for b in reversed(engine.load_history())]
+        except Exception as error:
+            return messagebox.showerror("기록을 읽지 못했어요", str(error), parent=self.history_window)
+        for b in batches:
+            state = "" if b["done"] else " (중단됨)"
+            node = tree.insert("", "end", iid=b["id"],
+                               text=f"{b['time'].replace('T', ' ')},  {b['count']}개{state},  {b['folder']}")
+            for before, after in b["changes"][:500]:
+                tree.insert(node, "end", text=f"{before}  →  {after}")
+            if len(b["changes"]) > 500:
+                tree.insert(node, "end", text=f"외 {len(b['changes']) - 500}개")
+        if not batches:
+            tree.insert("", "end", text="남아 있는 기록이 없어요.")
 
+    def delete_selected(self):
+        tree = self.history_tree
+        ids = {tree.parent(i) or i for i in tree.selection()}  # 안쪽 줄을 골라도 그 작업 전체
+        ids = [i for i in ids if not i.startswith("I")]  # "I001"은 안내 줄
+        if not ids:
+            return messagebox.showinfo("작업 기록", "지울 기록을 먼저 골라 주세요.", parent=self.history_window)
+        if messagebox.askyesno("기록 삭제", f"기록 {len(ids)}건을 지울까요?", parent=self.history_window):
+            for batch_id in ids:
+                engine.delete_history(batch_id)
+            self.fill_history()
 
-def move(src, dst):
-    if os.path.lexists(dst):
-        raise FileExistsError(f"이미 있는 이름이라 멈췄어요: {dst}")
-    os.rename(src, dst)
+    def delete_all(self):
+        if messagebox.askyesno("기록 삭제", "기록을 전부 지울까요?", parent=self.history_window):
+            engine.delete_history()
+            self.fill_history()
 
+    def save_csv(self):
+        if not self.rows:
+            return self.toast("저장할 목록이 없어요")
+        path = filedialog.asksaveasfilename(parent=self.root, defaultextension=".csv", initialfile="이름표_목록.csv",
+                                            filetypes=[("CSV", "*.csv")])
+        if not path:
+            return
+        safe = lambda v: f"'{v}" if str(v).startswith(("=", "+", "-", "@")) else v  # Excel 수식 실행 방지
+        try:
+            with open(path, "w", newline="", encoding="utf-8-sig") as file:
+                writer = csv.writer(file)
+                writer.writerow(["경로", "지금 이름", "바뀔 이름", "상태"])
+                writer.writerows([safe(v) for v in (r["rel"], r["old"], r["new"], r["message"] or r["status"])] for r in self.rows)
+            self.toast("목록을 저장했어요")
+        except OSError as error:
+            messagebox.showerror("저장하지 못했어요", str(error), parent=self.root)
 
-def run_ops(ops, skip_missing=False):
-    """순서대로 이름을 바꾸고, 하나라도 실패하면 전부 원래대로."""
-    done = []
-    try:
-        for src, dst in ops:
-            if skip_missing and not os.path.lexists(src):
-                continue
-            move(src, dst)
-            done.append((src, dst))
-    except OSError as error:
-        for src, dst in reversed(done):
-            try:
-                move(dst, src)
-            except OSError as again:
-                raise OSError(f"복구하지 못한 항목이 있어요. '되돌리기'를 눌러 주세요. ({again})") from error
-        raise OSError(f"바꾸지 못해서 모두 원래대로 돌렸어요. ({error})") from error
+    def load_preset(self, _event=None):
+        if preset := self.presets.get(self.preset.get()):
+            self.rules = copy.deepcopy(preset)
+            self.render_rules()
+            self.changed()
 
+    def save_preset(self):
+        if not self.rules:
+            return self.toast("먼저 규칙을 추가하세요")
+        name = simpledialog.askstring("프리셋 저장", "이름 (예: 여행 사진 정리)", initialvalue=self.preset.get(), parent=self.root)
+        if name and name.strip():
+            self.presets[name.strip()] = copy.deepcopy(self.rules)
+            self.preset.set(name.strip())
+            self.preset_box.configure(values=list(self.presets))
+            self.save_settings()
+            self.toast("프리셋을 저장했어요")
 
-def build_ops(root, items):
-    """[{rel, new}] 검증 후 (src, dst) 목록. 깊은 곳부터, 임시 이름을 거쳐 맞바꾸기/대소문자 변경 처리."""
-    root = Path(root).resolve()
-    rows = []
-    for item in items:
-        rel, name = item["rel"], item["new"]
-        path = root / rel
-        if Path(rel).is_absolute() or ".." in Path(rel).parts or not path.parent.resolve().is_relative_to(root):
-            raise ValueError(f"선택한 폴더 밖의 경로예요: {rel}")
-        if not os.path.lexists(path):
-            raise ValueError(f"파일이 사라졌어요. 새로고침해 주세요: {rel}")
-        if error := name_error(name):
-            raise ValueError(f"{rel}: {error}")
-        rows.append({"rel": Path(rel).as_posix(), "new": name, "is_dir": path.is_dir(),
-                     "status": "ok", "message": ""})
-    if len({r["rel"].casefold() for r in rows}) != len(rows):
-        raise ValueError("같은 항목이 두 번 들어왔어요")
-    check_conflicts(str(root), rows, False)
-    if bad := next((r for r in rows if r["status"] == "error"), None):
-        raise ValueError(f"{bad['rel']}: {bad['message']}")
-    ops = []
-    for depth in sorted({r["rel"].count("/") for r in rows}, reverse=True):
-        temps = []
-        for row in (r for r in rows if r["rel"].count("/") == depth):
-            src = root / row["rel"]
-            temp = src.parent / f".__rename_{uuid.uuid4().hex}"
-            ops.append((str(src), str(temp)))
-            temps.append((str(temp), str(src.parent / row["new"])))
-        ops += temps
-    return ops
+    def delete_preset(self):
+        name = self.preset.get()
+        if name not in self.presets:
+            return self.toast("삭제할 프리셋을 먼저 골라 주세요")
+        del self.presets[name]
+        self.preset.set("")
+        self.preset_box.configure(values=list(self.presets))
+        self.save_settings()
+        self.toast("프리셋을 삭제했어요")
 
+    def toggle_theme(self):
+        self.theme = "dark" if self.theme == "light" else "light"
+        del self.apply_button
+        self.build()
+        self.preview()
 
-def apply(root, items):
-    if not items:
-        raise ValueError("바꿀 항목이 없어요")
-    ops = build_ops(root, items)
-    history = load_history()
-    batch = {"time": datetime.now().isoformat(timespec="seconds"), "folder": str(root),
-             "count": len(items), "ops": ops, "done": False}
-    save_history(history + [batch])  # 도중에 꺼져도 되돌릴 수 있게 먼저 기록
-    try:
-        run_ops(ops)
-    except OSError as error:
-        if "복구하지 못한" not in str(error):
-            save_history(history)
-        raise
-    batch["done"] = True
-    save_history(history + [batch])
-    return len(items)
+    def save_settings(self):
+        data = {"theme": self.theme, "rules": self.rules, "presets": self.presets, "folder": self.folder.get(), "sort": self.sort.get()}
+        temp = SETTINGS.with_suffix(".tmp")
+        try:
+            temp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            os.replace(temp, SETTINGS)
+        except OSError:
+            self.toast("설정을 저장하지 못했어요")
 
-
-def undo():
-    history = load_history()
-    if not history:
-        raise ValueError("되돌릴 작업이 없어요")
-    batch = history[-1]
-    run_ops([(dst, src) for src, dst in reversed(batch["ops"])], skip_missing=not batch["done"])
-    save_history(history[:-1])
-    return batch["count"]
-
-
-# ---------- 작업 기록 ----------
-
-def describe(batch):
-    """화면용 요약. 임시 이름을 건너뛰고 '원래 경로 → 새 이름'으로 되돌려 보여줌."""
-    ops = batch.get("ops", [])
-    final = {src: dst for src, dst in ops if os.path.basename(src).startswith(".__rename_")}
-    changes = [[Path(os.path.relpath(src, batch["folder"])).as_posix(), os.path.basename(final[temp])]
-               for src, temp in ops if temp in final]
-    return {"id": ops[0][1] if ops else "", "changes": changes,
-            **{k: batch[k] for k in ("time", "folder", "count", "done")}}
-
-
-def delete_history(batch_id=None):
-    """기록만 지움(파일은 그대로). batch_id가 없으면 전부."""
-    save_history([] if batch_id is None else
-                 [b for b in load_history() if describe(b)["id"] != batch_id])
-
-
-# ---------- 서버 ----------
-
-def pick_folder():
-    code = ("import sys,tkinter as tk\nfrom tkinter import filedialog\n"
-            "r=tk.Tk();r.withdraw();r.attributes('-topmost',True)\n"
-            "sys.stdout.buffer.write(filedialog.askdirectory(parent=r).encode())")
-    return subprocess.run([sys.executable, "-c", code], capture_output=True, check=True).stdout.decode()
-
-
-def handle_api(path, body):
-    if path == "/api/pick":
-        return {"folder": pick_folder()}
-    with LOCK:
-        if path == "/api/history":
-            return {"batches": [describe(b) for b in reversed(load_history())]}
-        if path == "/api/delete":
-            if not body.get("all") and not body.get("id"):
-                raise ValueError("지울 기록을 골라 주세요")
-            delete_history(None if body.get("all") else body["id"])
-            return {}
-        if path == "/api/undo":
-            return {"count": undo()}
-        folder = str(body.get("folder", "")).strip().strip('"')
-        if not folder or not os.path.isabs(folder) or not os.path.isdir(folder):
-            raise ValueError("폴더를 찾을 수 없어요. 전체 경로를 확인해 주세요.")
-        if path == "/api/preview":
-            return {"rows": plan(folder, body.get("rules", []), body.get("options", {}))}
-        if path == "/api/apply":
-            return {"count": apply(folder, body.get("items", []))}
-    raise ValueError("알 수 없는 요청")
-
-
-def make_server(port=0):
-    token = secrets.token_urlsafe(24)
-
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
-
-        def send(self, code, data, kind="application/json"):
-            payload = data.encode() if isinstance(data, str) else json.dumps(data).encode()
-            self.send_response(code)
-            self.send_header("Content-Type", f"{kind}; charset=utf-8")
-            self.send_header("Content-Length", str(len(payload)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(payload)
-
-        def local_host(self):  # DNS rebinding 차단
-            return self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}"
-
-        def do_GET(self):
-            if not self.local_host() or self.path != "/":
-                return self.send(404, {"error": "not found"})
-            html = (HERE / "index.html").read_text(encoding="utf-8").replace("__TOKEN__", token)
-            self.send(200, html, "text/html")
-
-        def do_POST(self):
-            # 다른 웹페이지는 토큰을 읽을 수 없으므로 이름 변경 요청을 위조할 수 없음
-            if not self.local_host() or self.headers.get("X-Token") != token:
-                return self.send(403, {"error": "페이지를 새로고침해 주세요."})
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(length) or b"{}")
-                self.send(200, handle_api(self.path, body))
-            except re.error as error:
-                self.send(400, {"error": f"정규식이 잘못됐어요: {error}"})
-            except Exception as error:  # 요청 경계: 모든 오류를 화면에 알려줌
-                self.send(400, {"error": str(error)})
-
-    server = Server(("127.0.0.1", port), Handler)
-    server.token = token
-    return server
-
-
-def open_window(url):
-    """Edge 앱 창(주소창 없는 전용 창)으로 열기. Edge가 없으면 기본 브라우저를 쓰고 None."""
-    for base in ("PROGRAMFILES(X86)", "PROGRAMFILES"):
-        edge = Path(os.environ.get(base, ""), "Microsoft/Edge/Application/msedge.exe")
-        if edge.is_file():
-            return subprocess.Popen([str(edge), f"--app={url}", f"--user-data-dir={PROFILE}", "--no-first-run",
-                                     "--disable-background-mode", "--window-size=1280,860"])
-    webbrowser.open(url)
-
-
-def is_ours(url):
-    try:
-        with urllib.request.urlopen(url, timeout=3) as res:
-            return "<title>이름표" in res.read().decode()
-    except OSError:
-        return False
+    def close(self):
+        self.save_settings()
+        self.root.destroy()
 
 
 def main():
-    url = f"http://127.0.0.1:{PORT}/"
-    headless = "--no-browser" in sys.argv
-    try:
-        server = make_server(PORT)
-    except OSError as error:
-        if is_ours(url):  # 이미 켜져 있으면 창만 하나 더
-            open_window(url)
+    if os.name == "nt":
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # 흐릿하게 보이지 않게
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("nametag")  # 작업 표시줄 아이콘
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW(None, False, "nametag-app")
+        if ctypes.get_last_error() == 183:  # 두 창이 기록 파일을 동시에 쓰지 않게
+            ctypes.windll.user32.MessageBoxW(None, "이름표가 이미 켜져 있어요.", "이름표", 0x40)
             return
-        message = f"이름표를 켤 수 없어요. 포트 {PORT}를 다른 프로그램이 쓰고 있어요.\n{error}"
-        print(message)
-        if os.name == "nt":
-            ctypes.windll.user32.MessageBoxW(None, message, "이름표", 0x10)
-        return
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    print(f"이름표 실행 중: {url}\n끝내려면 창을 닫거나 Ctrl+C를 누르세요.", flush=True)
-    window = None if headless else open_window(url)
+    root = tk.Tk()
     try:
-        if window:
-            window.wait()  # 창을 닫으면 프로그램도 끝
-        else:
-            threading.Event().wait()
-    except KeyboardInterrupt:
+        root.iconbitmap(default=str(HERE / "icon.ico"))
+    except tk.TclError:
         pass
-    server.shutdown()
-    LOCK.acquire()  # 이름을 바꾸는 중이면 끝날 때까지 기다림
+    root.report_callback_exception = lambda _t, error, _tb: messagebox.showerror("이름표 오류", str(error))
+    App(root)
+    root.mainloop()
 
 
 if __name__ == "__main__":
