@@ -112,6 +112,8 @@ with tempfile.TemporaryDirectory() as tmp:
     window = tk.Tk()
     window.report_callback_exception = lambda _t, error, _tb: errors.append(error)
     ui = app.App(window)
+    real_report = ui.report
+    ui.report = lambda *_a, **_k: True
     ui.folder.set(str(root))
     for kind in app.RULES:
         ui.add_rule(kind)
@@ -136,15 +138,36 @@ with tempfile.TemporaryDirectory() as tmp:
     ui.delete_selected()
     assert eng.load_history() == []
     # 새 이름으로 통일: 오래된 것부터 '날짜_번호', 확장자는 소문자
+    # 한 번에 정리: 최하위 폴더마다 따로, 사진은 번호 / 동영상은 문자. 그 밖의 파일과 중간 폴더 파일은 그대로
     fresh = base / "fresh"
-    for day, name in enumerate(("IMG 10.JPG", "b.txt", "a.txt", "IMG 2.JPG"), 1):
+    names = ("top.jpg", "A/skip.jpg", "A/1/x.JPG", "A/1/y.mp4", "A/1/z.png", "A/1/w.MOV", "A/1/memo.txt",
+             "A/2/k.jpg", "B/q.mp4")
+    for day, name in enumerate(names, 1):
         make(fresh, name)
         stamp = datetime(2026, 1, day, 12).timestamp()
         os.utime(fresh / name, (stamp, stamp))
     ui.folder.set(str(fresh))
-    ui.rename_fresh()
-    assert [r["new"] for r in ui.rows] == ["2026-01-01_001.jpg", "2026-01-02_002.txt",
-                                          "2026-01-03_003.txt", "2026-01-04_004.jpg"], ui.rows
+    ui.tidy_media()
+    assert {r["rel"]: r["new"] for r in ui.rows} == {
+        "A/1/x.JPG": "2026-01-03_001.jpg", "A/1/y.mp4": "2026-01-04_A.mp4", "A/1/z.png": "2026-01-05_002.png",
+        "A/1/w.MOV": "2026-01-06_B.mov", "A/2/k.jpg": "2026-01-08_001.jpg", "B/q.mp4": "2026-01-09_A.mp4"}, ui.rows
+    assert [line[0] for line in ui.lines if line[1] is None] == ["A/1", "A/2", "B"]
+    assert eng.apply_rule({"type": "number", "pos": "replace"}, "v", "", 27, 0, 30, True)[0] == "BB"
+    before_tidy = tree(fresh)
+    ui.apply()
+    after_tidy = tree(fresh)
+    assert {"A/1/2026-01-04_A.mp4", "A/1/memo.txt", "top.jpg", "A/skip.jpg"} <= set(after_tidy), after_tidy
+    ui.undo()
+    assert tree(fresh) == before_tidy
+    # 빈 폴더나 대상이 없는 하위 폴더가 있어도 그 폴더는 '최하위'
+    for name in ("C/p.jpg", "D/v.mp4", "D/notes/readme.txt"):
+        make(fresh, name)
+    (fresh / "C/empty").mkdir()
+    found = {r["rel"] for r in eng.plan(str(fresh), [], {"kind": "media", "leaf": True})}
+    assert {"C/p.jpg", "D/v.mp4"} <= found and "top.jpg" not in found and "A/skip.jpg" not in found, found
+    # 미리보기/결과 창: 실제로 열어 보고 닫음
+    window.after(500, lambda: ui.report_window.destroy())
+    assert real_report("t", "n", [("A/1/x.JPG", "a.jpg")], "ok") is False
     ui.toggle_theme()
     window.update()
     assert app.load_settings()["theme"] == "dark" and app.load_settings()["sort"] == "수정한 날짜순"

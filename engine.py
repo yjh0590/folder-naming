@@ -9,7 +9,9 @@ from datetime import datetime
 from pathlib import Path
 
 HISTORY = Path.home() / ".nametag_history.json"
-LIMIT = 5000  # shortcut: 한 번에 5000개까지, 더 필요하면 목록을 나눠 불러오기
+LIMIT = 50000  # shortcut: 미리보기를 화면 스레드에서 만듦. 느려지면 백그라운드 스레드로
+IMAGE = set("jpg jpeg png gif bmp webp heic heif tif tiff avif raw cr2 cr3 nef arw dng".split())
+VIDEO = set("mp4 mov avi mkv wmv webm m4v flv mpg mpeg mts m2ts 3gp".split())
 RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"{p}{n}" for p in ("COM", "LPT") for n in "123456789¹²³")}
 
 
@@ -22,13 +24,18 @@ def to_int(value, default):
         return default
 
 
+def category(name):
+    ext = os.path.splitext(name)[1][1:].lower()
+    return "video" if ext in VIDEO else "image" if ext in IMAGE else "other"
+
+
 def place(stem, piece, pos, sep):
     if pos == "replace":
         return piece
     return f"{piece}{sep}{stem}" if pos == "prefix" else f"{stem}{sep}{piece}"
 
 
-def apply_rule(rule, stem, ext, index, mtime):
+def apply_rule(rule, stem, ext, index, mtime, size=1, video=False):
     kind = rule.get("type")
     if kind == "replace":
         find = rule.get("find", "")
@@ -55,8 +62,16 @@ def apply_rule(rule, stem, ext, index, mtime):
             return re.sub(r"[A-Za-z]+(?:'[A-Za-z]+)?", lambda m: m[0].capitalize(), stem), ext
         return (stem.upper() if mode == "upper" else stem.lower()), ext
     if kind == "number":
-        number = to_int(rule.get("start"), 1) + index * to_int(rule.get("step"), 1)
-        digits = str(number).zfill(min(max(to_int(rule.get("pad"), 2), 1), 12))
+        start, step = to_int(rule.get("start"), 1), to_int(rule.get("step"), 1)
+        if video:  # A, B … Z. 26개를 넘으면 AA, AB … (자릿수를 맞춰야 이름순이 유지됨)
+            width = 1
+            while 26 ** width < size:
+                width += 1
+            digits = "".join(chr(65 + index // 26 ** k % 26) for k in reversed(range(width)))
+        else:
+            last = start + (size - 1) * step
+            pad = min(max(to_int(rule.get("pad"), 2), 1), 12)
+            digits = str(start + index * step).zfill(max(pad, len(str(abs(start))), len(str(abs(last)))))
         return place(stem, digits, rule.get("pos", "suffix"), rule.get("sep", "_")), ext
     if kind == "date":
         text = datetime.fromtimestamp(mtime).strftime(rule.get("format") or "%Y-%m-%d")
@@ -84,17 +99,31 @@ def apply_rule(rule, stem, ext, index, mtime):
     return stem, ext
 
 
-def new_name(item, rules, index):
+def new_name(item, rules):
     stem, ext = (item["name"], "") if item["is_dir"] else os.path.splitext(item["name"])
-    number_index = index
     for rule in rules:
         if rule.get("on", True):
-            if rule.get("type") == "number" and rule.get("perfolder"):
-                number_index = item.get("folder_index", index)
-            else:
-                number_index = index
-            stem, ext = apply_rule(rule, stem, ext, number_index, item["mtime"])
+            split = bool(rule.get("split"))
+            index, size = item["pos"][bool(rule.get("perfolder")), split]
+            video = split and not item["is_dir"] and category(item["name"]) == "video"
+            stem, ext = apply_rule(rule, stem, ext, index, item["mtime"], size, video)
     return stem + ext
+
+
+def count_positions(items):
+    """번호 규칙용: (폴더별?, 사진·동영상 따로?) 조합마다 몇 번째인지와 그 묶음의 크기."""
+    for item in items:
+        item["pos"] = {}
+    for perfolder in (False, True):
+        for split in (False, True):
+            groups = {}
+            for item in items:
+                key = (os.path.dirname(item["rel"]) if perfolder else "",
+                       category(item["name"]) if split and not item["is_dir"] else "")
+                groups.setdefault(key, []).append(item)
+            for group in groups.values():
+                for i, item in enumerate(group):
+                    item["pos"][perfolder, split] = (i, len(group))
 
 
 def name_error(name):
@@ -129,7 +158,7 @@ def scan(root, opts):
     kind = opts.get("kind", "files")
     query = unicodedata.normalize("NFC", opts.get("query", "")).casefold()
     exts = {e.lstrip(".").casefold() for e in re.split(r"[,\s]+", opts.get("exts", "")) if e}
-    items, stack = [], [root]
+    items, stack, occupied = [], [root], set()
     while stack:
         folder = stack.pop()
         try:
@@ -138,24 +167,35 @@ def scan(root, opts):
             if folder == root:
                 raise
             continue
+        if not opts.get("hidden"):
+            entries = [e for e in entries if not is_hidden(e)]
         for entry in entries:
-            if not opts.get("hidden") and is_hidden(entry):
-                continue
             is_dir = entry.is_dir(follow_symlinks=False)
-            if is_dir and opts.get("recursive"):
+            if is_dir and (opts.get("recursive") or opts.get("leaf")):
                 stack.append(entry.path)
-            if (kind == "files" and is_dir) or (kind == "folders" and not is_dir):
+            if (kind in ("files", "media") and is_dir) or (kind == "folders" and not is_dir):
                 continue
+            if kind == "media" and category(entry.name) == "other":
+                continue
+            rel = Path(entry.path).relative_to(root).as_posix()
+            occupied.add(os.path.dirname(rel))  # 검색·확장자 필터와 상관없이 '내용이 있는 폴더'
             if query and query not in unicodedata.normalize("NFC", entry.name).casefold():
                 continue
             if exts and (is_dir or os.path.splitext(entry.name)[1].lstrip(".").casefold() not in exts):
                 continue
             info = entry.stat(follow_symlinks=False)
-            rel = Path(entry.path).relative_to(root).as_posix()
             items.append({"rel": rel, "name": entry.name, "is_dir": is_dir,
                           "mtime": info.st_mtime, "size": info.st_size})
         if len(items) > LIMIT:
             raise ValueError(f"항목이 {LIMIT}개를 넘어요. 검색어나 확장자로 좁혀 주세요.")
+    if opts.get("leaf"):
+        # 최하위 = 대상 파일이 있는 폴더 중 그 아래에는 더 없는 곳 (빈 폴더·메모만 든 폴더는 무시)
+        parents = {""} if occupied - {""} else set()
+        for folder in occupied:
+            while "/" in folder:
+                folder = folder.rsplit("/", 1)[0]
+                parents.add(folder)
+        items = [i for i in items if os.path.dirname(i["rel"]) not in parents]
     by = opts.get("sort", "name")
     key = {"name": lambda i: natural_key(i["name"]),
            "date": lambda i: (i["mtime"], natural_key(i["name"])),
@@ -197,18 +237,16 @@ def check_conflicts(root, rows, autofix):
 
 def plan(root, rules, opts):
     excluded = set(opts.get("excluded", []))
-    rows, index, per_folder = [], 0, {}
-    for item in scan(root, opts):
-        parent = os.path.dirname(item["rel"])
+    items = scan(root, opts)
+    count_positions([i for i in items if i["rel"] not in excluded])
+    rows = []
+    for item in items:
         row = {"rel": item["rel"], "old": item["name"], "new": item["name"], "is_dir": item["is_dir"],
                "size": item["size"], "mtime": item["mtime"], "status": "off", "message": ""}
         rows.append(row)
         if item["rel"] in excluded:
             continue
-        item["folder_index"] = per_folder.get(parent, 0)
-        per_folder[parent] = item["folder_index"] + 1
-        row["new"] = new_name(item, rules, index)
-        index += 1
+        row["new"] = new_name(item, rules)
         if row["new"] == row["old"]:
             row["status"] = "same"
         elif error := name_error(row["new"]):
