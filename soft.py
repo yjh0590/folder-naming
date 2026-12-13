@@ -28,8 +28,18 @@ def rounded(root, size, radius, fill, outside, edge=None, check=None):
     image = tk.PhotoImage(master=root, width=size, height=size)
     half = size / 2
     stroke = [(.27, .52), (.43, .68), (.73, .34)]
-    for y in range(size):
-        for x in range(size):
+    band = range(size)
+    if not check and size > radius * 2 + 4:  # 큰 배경 그림: 곧은 부분은 한 번에 칠하고 모서리만 점 단위로
+        r = math.ceil(radius) + 2
+        image.put(fill, to=(r, r, size - r, size - r))
+        for i in range(r):
+            color = edge if edge and i == 0 else fill  # 모서리와 같은 1px
+            for box in ((r, i, size - r, i + 1), (r, size - 1 - i, size - r, size - i),
+                        (i, r, i + 1, size - r), (size - 1 - i, r, size - i, size - r)):
+                image.put(color, to=box)
+        band = [*range(r), *range(size - r, size)]
+    for y in band:
+        for x in band:
             dx = max(abs(x + .5 - half) - (half - radius), 0)
             dy = max(abs(y + .5 - half) - (half - radius), 0)
             distance = math.hypot(dx, dy) - radius
@@ -45,6 +55,9 @@ def rounded(root, size, radius, fill, outside, edge=None, check=None):
                     color = mix(color, check, ink)
             image.put(mix(outside, color, cover), (x, y))
     return image
+
+
+TILE = 256
 
 
 class Soft:
@@ -64,11 +77,12 @@ class Soft:
     def element(self, name, radius, outside, normal, **states):
         """normal과 states는 (채움색, 테두리색). 9칸으로 늘려 쓰는 배경 요소."""
         if name not in self.made:
-            size = radius * 2 + 4
+            corner = radius * 2 + 4
+            size = corner + TILE  # 가운데가 작으면 큰 카드를 수만 번 나눠 그려서 창이 버벅임
             draw = lambda pair: self.image(size, radius, pair[0], outside, edge=pair[1])
             ttk.Style(self.root).element_create(
                 name, "image", draw(normal), *[(state, draw(pair)) for state, pair in states.items()],
-                border=radius, sticky="nsew")
+                border=radius, sticky="nsew", width=corner, height=corner)
             self.made.add(name)
         return name
 
